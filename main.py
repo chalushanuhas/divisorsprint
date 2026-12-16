@@ -1,31 +1,101 @@
 import os
 import sys
-from math import gcd, isqrt
+from math import gcd, isqrt, prod
 
-# Primes below 100, trial-divided out before anything heavier runs. Their
-# product lets one C-level gcd skip the whole loop when n shares no factor
-# with any of them (the common case for large primes and hard semiprimes).
-SMALL = (2, 3, 5, 7, 11, 13, 17, 19, 23, 29, 31, 37, 41, 43, 47, 53, 59, 61,
-         67, 71, 73, 79, 83, 89, 97)
-PRIMORIAL = 2305567963945518424753102147331756070  # product of SMALL
+
+def _primes(limit):
+    bs = bytearray(b"\x01") * limit
+    bs[0:2] = b"\x00\x00"
+    for i in range(2, isqrt(limit) + 1):
+        if bs[i]:
+            bs[i * i :: i] = b"\x00" * len(bs[i * i :: i])
+    return [i for i in range(limit) if bs[i]]
+
+
+PRIMES = _primes(1000)
+PRIMORIAL = prod(PRIMES)
+_P1_EXP = None
+
+
+def _p1_exponent():
+    # lcm(1..5000) from prime powers, built lazily on first hard composite.
+    global _P1_EXP
+    if _P1_EXP is None:
+        exp = 1
+        for p in _primes(5000):
+            q = p
+            while q * p <= 5000:
+                q *= p
+            exp *= q
+        _P1_EXP = exp
+    return _P1_EXP
+
+
+def _jacobi(a, n):
+    a %= n
+    result = 1
+    while a:
+        while a % 2 == 0:
+            a //= 2
+            if n % 8 in (3, 5):
+                result = -result
+        a, n = n, a
+        if a % 4 == 3 and n % 4 == 3:
+            result = -result
+        a %= n
+    return result if n == 1 else 0
+
+
+def _lucas_strong(n):
+    # Strong Lucas test with Selfridge parameters (P = 1, D = 5, -7, 9, ...).
+    d_param = 5
+    while True:
+        g = gcd(d_param, n)
+        if 1 < g < n:
+            return False
+        if _jacobi(d_param, n) == -1:
+            break
+        d_param = -(d_param + 2) if d_param > 0 else -(d_param - 2)
+    q_param = (1 - d_param) // 4
+    d = n + 1
+    s = (d & -d).bit_length() - 1
+    d >>= s
+    u, v, qk = 1, 1, q_param
+    for bit in bin(d)[3:]:
+        u = u * v % n
+        v = (v * v - 2 * qk) % n
+        qk = qk * qk % n
+        if bit == "1":
+            u, v = u + v, d_param * u + v
+            if u & 1:
+                u += n
+            if v & 1:
+                v += n
+            u = u // 2 % n
+            v = v // 2 % n
+            qk = qk * q_param % n
+    if u == 0 or v == 0:
+        return True
+    for _ in range(s - 1):
+        v = (v * v - 2 * qk) % n
+        qk = qk * qk % n
+        if v == 0:
+            return True
+    return False
 
 
 def is_prime(n):
-    # Deterministic Miller-Rabin. Below the known thresholds the first few
-    # prime bases already decide primality; above them the known seven-base
-    # set decides every n < 2^64, so strong pseudoprimes and Carmichael
-    # numbers are still caught.
     if n < 2:
         return False
+    if n < 4759123141:
+        bases = (2, 7, 61)
+    elif n < 2152302898747:
+        bases = (2, 3, 5, 7, 11)
+    else:
+        bases = (2,)
     d = n - 1
     s = (d & -d).bit_length() - 1
     d >>= s
-    if n < 2152302898747:
-        bases = (2, 3, 5, 7, 11)
-    elif n < 3474749660383:
-        bases = (2, 3, 5, 7, 11, 13)
-    else:
-        bases = (2, 325, 9375, 28178, 450775, 9780504, 1795265022)
     for a in bases:
         if a % n == 0:
             continue
@@ -38,29 +108,47 @@ def is_prime(n):
                 break
         else:
             return False
-    return True
+    if len(bases) > 1:
+        return True
+    # Large n: Miller-Rabin base 2 plus strong Lucas (Baillie-PSW, exact
+    # below 2^64) beats the seven-base deterministic set on CPU time.
+    r = isqrt(n)
+    if r * r == n:
+        return False
+    return _lucas_strong(n)
 
 
 def pollard(n):
-    # Brent's Pollard rho. If a cycle closes without splitting n (this
-    # happens for x^2 + 1 from 2 on some inputs), retry with the next
-    # constant.
     c = 1
+    tried_p1 = False
     while True:
         y, r, q, g = 2, 1, 1, 1
         ys = y
         while g == 1:
+            if r == 4096 and not tried_p1:
+                # ~8000 Brent steps found nothing, so the smallest factor is
+                # probably large: one Pollard p-1 shot (a single C-level
+                # pow) is worth trying before rho grinds on.
+                tried_p1 = True
+                exp = _p1_exponent()
+                for a in (2, 3):
+                    g = gcd(pow(a, exp, n) - 1, n)
+                    if 1 < g < n:
+                        return g
+                    if g == 1:
+                        break
+                g = 1
             x = y
             for _ in range(r):
                 y = (y * y + c) % n
             k = 0
             while k < r and g == 1:
                 ys = y
-                for _ in range(128 if r - k > 128 else r - k):
+                for _ in range(256 if r - k > 256 else r - k):
                     y = (y * y + c) % n
                     q = q * (x - y) % n
                 g = gcd(q, n)
-                k += 128
+                k += 256
             r <<= 1
         if g == n:
             g = 1
@@ -75,9 +163,6 @@ def pollard(n):
 def factor(n, out):
     if n == 1:
         return
-    # Perfect squares (squares of large primes, fourth powers, ...) would
-    # make rho crawl; factoring the root and doubling exponents is exact
-    # and instant. isqrt is exact, so close-prime products are not fooled.
     r = isqrt(n)
     if r * r == n:
         sub = {}
@@ -88,9 +173,6 @@ def factor(n, out):
     if is_prime(n):
         out[n] = out.get(n, 0) + 1
         return
-    # Same idea for cubes of primes, checked only once n is known composite
-    # so primes never pay for the float cube root. The float value only
-    # nominates candidates; the exact cube check decides.
     cr = round(n ** (1 / 3))
     for cand in (cr - 1, cr, cr + 1):
         if cand > 1 and cand * cand * cand == n:
@@ -106,25 +188,24 @@ def factor(n, out):
 
 def sigma(n):
     out = {}
-    if gcd(n, PRIMORIAL) > 1:
-        for p in SMALL:
-            if p * p > n:
+    g = gcd(n, PRIMORIAL)
+    if g > 1:
+        rest = g
+        for p in PRIMES:
+            if p * p > rest:
                 break
-            while n % p == 0:
-                out[p] = out.get(p, 0) + 1
-                n //= p
-        else:
-            p = SMALL[-1]
-    else:
-        p = SMALL[-1]
+            if rest % p == 0:
+                while rest % p == 0:
+                    rest //= p
+                while n % p == 0:
+                    out[p] = out.get(p, 0) + 1
+                    n //= p
+        if rest > 1:
+            while n % rest == 0:
+                out[rest] = out.get(rest, 0) + 1
+                n //= rest
     if n > 1:
-        if p * p > n:
-            # Trial division covered every prime up to sqrt(n): leftover is
-            # prime (this also covers a leftover square of a small prime,
-            # whose root was trial-divided out above).
-            out[n] = out.get(n, 0) + 1
-        else:
-            factor(n, out)
+        factor(n, out)
     total = 1
     for p, e in out.items():
         total *= p + 1 if e == 1 else (p ** (e + 1) - 1) // (p - 1)
@@ -148,7 +229,7 @@ def main():
         return
     cache = {}
     answers = []
-    for x in nums[1:1 + nums[0]]:
+    for x in nums[1 : 1 + nums[0]]:
         ans = cache.get(x)
         if ans is None:
             ans = cache[x] = sigma(x)
